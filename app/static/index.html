@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PrintGuard AI Check</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/static/icon.svg" alt="" width="36" height="36">
+    <div>
+      <h1>PrintGuard AI Check</h1>
+      <p class="sub">Claude confirms PrintGuard alerts before they reach your phone.</p>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="poll-now" type="button">Check now</button>
+    <button id="test-notify" type="button" class="secondary">Send test notification</button>
+  </div>
+</header>
+
+<div class="statusbar">
+  <span id="mode" class="pill starting">Starting</span>
+  <span id="poll-meta" class="muted"></span>
+</div>
+<div id="error-banner" class="banner" hidden></div>
+
+<main>
+  <section>
+    <h2>Printers</h2>
+    <div id="monitors" class="cards"><p class="muted">Waiting for the first poll…</p></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Recent checks</h2>
+      <label class="inline"><input type="checkbox" id="show-skipped"> Show skipped alerts</label>
+    </div>
+    <div id="checks" class="checks"><p class="muted">No checks yet.</p></div>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <form id="settings" class="settings" autocomplete="off"><p class="muted">Loading…</p></form>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

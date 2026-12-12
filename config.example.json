@@ -1,0 +1,24 @@
+{
+  "active_interval_s": 60,
+  "ai_timeout_s": 180,
+  "attach_photo": true,
+  "claude_oauth_token": "",
+  "effort": "low",
+  "enabled": true,
+  "idle_interval_min": 10,
+  "keep_checks": 200,
+  "max_checks_per_hour": 10,
+  "min_check_interval_min": 3,
+  "model": "opus",
+  "monitors": {
+    "a1b2c3d4": {
+      "ai_check": true,
+      "notes": "Enclosed printer. The camera looks at the build plate from the front and above."
+    }
+  },
+  "notify_ai_errors": true,
+  "notify_unsure": true,
+  "printguard_token": "",
+  "printguard_url": "http://192.168.1.10:8010",
+  "pushbullet_token": ""
+}

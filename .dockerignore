@@ -1,0 +1,10 @@
+data
+tests
+.git
+**/__pycache__
+*.md
+config.example.json
+docker-compose.yml
+install.sh
+.git
+LICENSE

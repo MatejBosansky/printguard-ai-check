@@ -1,0 +1,119 @@
+# PrintGuard AI Check
+
+A companion service for [PrintGuard](https://github.com/oliverbravery/PrintGuard). When PrintGuard raises a print-failure alert, Claude looks at the photos first, and only real failures reach your phone through Pushbullet. False alarms are just logged.
+
+Claude runs through the Claude Code CLI signed in with **your own Claude subscription**, so no API key or per-call billing is needed. The service needs no PrintGuard plugin: it only reads PrintGuard's REST API.
+
+## How it works
+
+1. While all printers are off, the service asks PrintGuard every 10 minutes whether one has been switched on (PrintGuard reports it online).
+2. While a printer is on, it polls PrintGuard's recent alerts every minute, so an alert early in a print is seen quickly. Alerts are checked only while PrintGuard is watching that printer's print.
+3. For a new alert it fetches the photo PrintGuard saved for that alert and a fresh frame from the camera. It asks Claude for a verdict: `failure`, `ok` or `unsure`.
+4. What happens next depends on the verdict:
+   - `failure` goes to Pushbullet with the photo.
+   - `unsure` goes to Pushbullet too, unless you turn that off.
+   - `ok` is only logged.
+
+Safety nets:
+
+- **3-minute guard.** Claude checks one printer at most once every 3 minutes. Alerts in between wait, and the next check covers them.
+- **Hourly limit.** At most 10 AI checks run per hour. Above that, alerts are forwarded without a check, so the limit never hides a real failure.
+- **Fail-open.** The alert is forwarded unchecked if the AI check fails, for example when the usage limit is reached, Claude is unreachable, the token is invalid or there is no photo.
+
+Each PrintGuard monitor (printer camera) is handled on its own, with its own guard, AI on/off switch and notes about the camera view.
+
+Expect notifications to arrive up to about 1 to 1.5 minutes after PrintGuard's alert: the poll interval plus the roughly 10-second check.
+
+## Requirements
+
+- PrintGuard 3.x reachable over HTTP. Its read API is open until you create API tokens. After that, paste a token with `read` scope in the UI.
+- Docker. The image builds on arm64, such as a Jetson Orin, and on amd64.
+- A Claude Pro or Max subscription.
+- A Pushbullet access token.
+- Turn off other alert notifications, or false alarms keep arriving: PrintGuard's own "Push notifications" on the monitor, and any notification plugin such as `pushbullet-alerts`.
+
+## Install
+
+1. Copy this folder to the Docker host, for example `git clone https://github.com/MatejBosansky/printguard-ai-check`.
+2. Run `./install.sh`, or `sudo ./install.sh` if your user cannot run Docker. It does three things:
+   - builds the image `printguard-ai-check:latest` with the latest Claude Code;
+   - creates `data/` (mode 700);
+   - optionally copies a Pushbullet token from another app's JSON config, when you run it as `SEED_PUSHBULLET_FROM=/path/to/config.json ./install.sh`. The token is never printed.
+3. Set your PrintGuard address and time zone in `docker-compose.yml`, then start it with `docker compose up -d`. In Portainer, go to Stacks, then Add stack, paste `docker-compose.yml` and replace `./data` with an absolute path on the host.
+4. Open `http://<host>:8011` and finish the setup:
+   - Paste the Claude Code token (see below).
+   - Check the Pushbullet token.
+   - Press **Send test notification**.
+   - Press **Test AI on the current frame**.
+5. For each printer, describe the camera view in **Notes for the AI**. For example, mention a logo on the build plate or strong reflections. This helps Claude ignore what is normal for that camera.
+
+To update, run `./install.sh` again, then `docker compose up -d` (in Portainer: Update the stack, without re-pulling the image).
+
+## Signing in to Claude
+
+On a computer where Claude Code is signed in to your subscription, run:
+
+```bash
+claude setup-token
+```
+
+It prints a long-lived token (`sk-ant-oat01-…`). Paste it into **Claude Code token** in the UI. You can also pass it as the `CLAUDE_CODE_OAUTH_TOKEN` environment variable of the container.
+
+The service runs the unmodified Claude Code CLI with your own login, just as you would in a terminal. Each check is one short headless run:
+
+- Claude gets only the Read tool, inside an empty folder that holds the photos.
+- No MCP servers, slash commands or saved sessions are used.
+
+Checks count toward your plan's usage limits like any other Claude use. The log in the UI shows each check's duration and an API-price estimate as a rough measure.
+
+## Settings
+
+Everything is set in the web UI and saved to `data/config.json`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Service enabled | on | When off, alerts are neither checked nor forwarded |
+| PrintGuard address | `PRINTGUARD_URL` | Base URL of the PrintGuard hub |
+| PrintGuard API token | none | Needed only once PrintGuard has API tokens (`read` scope) |
+| While all printers are off, check whether one is switched on every | 10 min | Polling while every printer is off |
+| While a printer is on, look for new alerts every | 60 s | Polling while a printer is on |
+| Minimum time between AI checks of one printer | 3 min | The guard described above; 0 turns it off |
+| Maximum AI checks per hour | 10 | Above this, alerts are forwarded unchecked |
+| Claude model | `opus` | An alias (`opus`, `sonnet`, `haiku`) or a full model ID |
+| Effort | `low` | Claude Code's `--effort` |
+| Timeout | 180 s | A slower answer counts as a failed check |
+| Notify when the AI is unsure | on | |
+| Notify when the AI check fails | on | The alert is forwarded unchecked |
+| Attach the photo | on | The latest frame, or the alert photo if there is none |
+| Checks to keep in the log | 200 | Older checks and their photos are deleted |
+
+Each printer also has an **AI check** switch: with it off, alerts are forwarded unchecked. It also has **Notes for the AI**, which are added to the prompt.
+
+## Files
+
+`data/` holds the following:
+
+- `config.json`: settings and tokens, mode 600.
+- `state.json`: the last alert seen, pending alerts and recent AI runs.
+- `checks.json`: the log shown in the UI.
+- `checks/`: the photos each check used.
+
+## Security
+
+- The UI has no login, like PrintGuard itself, so keep its port on your LAN.
+- Tokens are never sent back to the browser. The UI only shows whether each one is set.
+- Requests that change something must be JSON from the same origin, so another website cannot drive the API through your browser.
+- The container runs as an unprivileged user.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -t .
+DATA_DIR=./data PORT=8031 PRINTGUARD_URL=http://192.168.1.10:8010 python3 -m app
+```
+
+The service uses only the Python standard library (3.12+) and needs the `claude` CLI on `PATH` for real checks.
+
+## License
+
+MIT, see [LICENSE](LICENSE). PrintGuard is a separate project by its own author; this service is not affiliated with it and only uses its REST API.

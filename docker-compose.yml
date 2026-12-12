@@ -1,0 +1,16 @@
+# PrintGuard AI Check
+# Web UI: http://<docker-host>:8011  (no built-in login: keep it on your LAN only)
+# Build the image first, in this folder: ./install.sh
+# For a Portainer stack, replace ./data with an absolute path on the host.
+services:
+  printguard-ai-check:
+    image: printguard-ai-check:latest   # built locally by install.sh, not pulled
+    container_name: printguard-ai-check
+    restart: unless-stopped
+    ports:
+      - "8011:8080"
+    environment:
+      TZ: UTC   # your time zone, used for times in notifications
+      PRINTGUARD_URL: http://192.168.1.10:8010   # your PrintGuard hub; used until another address is saved in the UI
+    volumes:
+      - ./data:/data   # config.json (tokens, mode 600), state, check log
