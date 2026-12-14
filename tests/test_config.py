@@ -102,10 +102,27 @@ class ConfigTest(unittest.TestCase):
     def test_monitor_settings_merge(self):
         cfg = apply_patch(defaults({}), {"monitors": {"m1": {"notes": " Logo on the plate. "}}})
         cfg = apply_patch(cfg, {"monitors": {"m1": {"ai_check": False}}})
-        self.assertEqual(monitor_settings(cfg, "m1"), {"ai_check": False, "notes": "Logo on the plate."})
-        self.assertEqual(monitor_settings(cfg, "other"), {"ai_check": True, "notes": ""})
+        view = {"view_azimuth": -35.0, "view_elevation": 30.0}
+        self.assertEqual(monitor_settings(cfg, "m1"), {"ai_check": False, "notes": "Logo on the plate.", **view})
+        self.assertEqual(monitor_settings(cfg, "other"), {"ai_check": True, "notes": "", **view})
+        cfg = apply_patch(cfg, {"monitors": {"m1": {"view_azimuth": -200, "view_elevation": 40}}})
+        self.assertEqual((cfg["monitors"]["m1"]["view_azimuth"], cfg["monitors"]["m1"]["view_elevation"]), (-90.0, 40.0))
         cfg = apply_patch(cfg, {"monitors": {"m1": None}})
         self.assertEqual(cfg["monitors"], {})
+
+    def test_printer_access_codes_are_secret(self):
+        settings = Settings(self.path, env={})
+        public = settings.update({"printer_codes": {"p1": " 1234 abcd "}})
+        self.assertEqual(settings.get()["printer_codes"], {"p1": "1234abcd"})
+        self.assertEqual(public["printer_codes_set"], {"p1": True})
+        self.assertNotIn("1234abcd", json.dumps(public))
+        settings.update({"printer_codes": {"p1": ""}})
+        self.assertEqual(settings.get()["printer_codes"], {"p1": "1234abcd"})
+        settings.update({"printer_codes": {"p1": None}})
+        self.assertEqual(settings.get()["printer_codes"], {})
+        for bad in ({"p1": "12-34!"}, {"../p": "12345678"}, {"p1": 1234}, ["p1"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                settings.update({"printer_codes": bad})
 
     def test_failed_update_changes_nothing(self):
         settings = Settings(self.path, env={})

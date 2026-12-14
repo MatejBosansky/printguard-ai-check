@@ -117,6 +117,10 @@ legend { font-weight: 600; padding: 0 0.35rem; }
 .row { display: grid; gap: 0.3rem; max-width: 640px; }
 .with-button { display: flex; gap: 0.5rem; align-items: center; }
 .help { color: var(--muted); font-size: 0.85rem; }
+.stack-box { display: grid; gap: 0.4rem; padding: 0.6rem 0.7rem; border: 1px dashed var(--line); border-radius: 8px; }
+.stack-box .label { font-size: 0.9rem; color: var(--muted); margin: 0; }
+input.narrow { width: 5rem; }
+.with-button.small { font-size: 0.85rem; color: var(--muted); flex-wrap: wrap; }
 .saved { color: var(--good); font-weight: 400; font-size: 0.85rem; }
 .missing { color: var(--muted); font-weight: 400; font-size: 0.85rem; }
 

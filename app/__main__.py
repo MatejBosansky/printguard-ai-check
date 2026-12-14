@@ -17,6 +17,7 @@ import threading
 
 from . import __version__
 from .config import Settings
+from .previews import Previews
 from .store import Store
 from .verifier import ClaudeVerifier
 from .web import App, make_server
@@ -35,7 +36,7 @@ def main() -> None:
     settings = Settings(os.path.join(data_dir, "config.json"))
     store = Store(data_dir)
     verifier = ClaudeVerifier(binary=os.environ.get("CLAUDE_BIN", "claude"))
-    worker = Worker(settings, store, verifier)
+    worker = Worker(settings, store, verifier, previews=Previews(data_dir))
 
     def find_version() -> None:
         worker.claude_version = verifier.version() or ""  # "" tells the UI it was looked for and not found

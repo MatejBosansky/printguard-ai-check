@@ -44,6 +44,16 @@ the detector reacted to and whether things got worse. Give a short reason, one o
 that names what you see. Set confidence between 0 and 1."""
 
 
+DRAWING = """The drawing in ./expected.jpg comes from the sliced print file. It shows what the printer
+has been told to build up to now: the parts, any support structures and, faintly, what is still to
+come. Tree supports have thin trunks and branches that can look like loose strands in a photo, and
+support interface layers can look messy; where the drawing shows supports, such structures are
+expected and are not spaghetti. Use the drawing to decide whether what you see belongs to the print.
+A failure is something the drawing does not explain: filament tangled or hanging where the drawing
+shows nothing, a part that is missing, moved or broken, or a blob on the nozzle. The drawing's
+viewpoint and colours differ from the camera's."""
+
+
 @dataclass
 class Photo:
     """A photo handed to Claude as ``./<name>.jpg``."""
@@ -97,9 +107,11 @@ def build_prompt(
             f"An automatic detector (PrintGuard) flagged a possible print failure{score}. That detector "
             "produces many false alarms, so judge only from what you see in the photos."
         )
-    lines += ["", "Photos in the current folder:"]
+    lines += ["", "Pictures in the current folder:"]
     lines += [f"- ./{photo.name}.jpg: {photo.caption}" for photo in photos]
     lines += ["", CRITERIA]
+    if any(photo.name == "expected" for photo in photos):
+        lines += ["", DRAWING]
     return "\n".join(lines)
 
 

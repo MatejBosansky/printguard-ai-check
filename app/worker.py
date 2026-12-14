@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .config import Settings, monitor_settings
 from .notifier import NotifyError, Pushbullet
+from .previews import Previews, printer_host
 from .printguard import PrintGuard, PrintGuardError
 from .store import Store
 from .verifier import ClaudeVerifier, Photo, Verdict, build_prompt
@@ -32,6 +33,8 @@ log = logging.getLogger(__name__)
 
 HOUR_S = 3600.0
 SNAP_MATCH_S = 5.0
+STALE_S = 900.0
+"""Alerts older than this (or two idle intervals, if longer) when first read are ignored, e.g. after downtime."""
 PROVIDERS = {
     "bambu": "Bambu Lab",
     "creality": "Creality",
@@ -132,9 +135,11 @@ class Worker:
         *,
         make_client: Callable[[Mapping[str, Any]], Any] | None = None,
         make_notifier: Callable[[Mapping[str, Any]], Any] | None = None,
+        previews: Previews | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.settings = settings
+        self.previews = previews
         self.store = store
         self.verifier = verifier
         self._make_client = make_client or (lambda cfg: PrintGuard(cfg["printguard_url"], cfg["printguard_token"]))
@@ -199,6 +204,7 @@ class Worker:
             self._handle(cfg, client, monitor_id, by_id, printers, watched)
         self.store.save_state()
         busy = any(printer_on(m, printers.get(m.get("printer_id"))) for m in monitors)
+        self._prefetch(cfg, monitors, printers)
         self._update_status(
             mode="active" if busy else "idle",
             error=None,
@@ -221,10 +227,15 @@ class Worker:
             state["last_alert_ts"] = float(alerts[-1]["ts"]) if alerts else 0.0
             log.info("starting fresh: alerts older than this poll are ignored")
             return
+        stale_before = self._clock() - max(STALE_S, 2 * cfg["idle_interval_min"] * 60.0)
+        stale = 0
         for alert in alerts:
             if alert["ts"] <= state["last_alert_ts"]:
                 continue
             state["last_alert_ts"] = float(alert["ts"])
+            if alert["ts"] < stale_before:
+                stale += 1  # from before the service was down or paused: too old to act on
+                continue
             monitor_id = alert["monitor_id"]
             item = {"ts": float(alert["ts"]), "score": _number(alert.get("score"))}
             if monitor_id in watched:
@@ -234,6 +245,8 @@ class Worker:
                 monitor = by_id.get(monitor_id)
                 printer = printers.get(monitor.get("printer_id")) if monitor else None
                 self._skip(cfg, monitor, printer, monitor_id, [item], "the print was no longer running when the alert was read")
+        if stale:
+            log.info("ignored %d alerts older than %.0f minutes", stale, (self._clock() - stale_before) / 60)
 
     def _handle(self, cfg, client, monitor_id, by_id, printers, watched) -> None:
         entry = self.store.monitor(monitor_id)
@@ -265,6 +278,7 @@ class Worker:
         photos = self._photos(client, monitor, newest)
         ctx = _context(monitor, printer, monitor["id"])
         if photos:
+            photos = photos + self._preview_photos(cfg, monitor, printer, settings)
             prompt = build_prompt(
                 photos,
                 printer=ctx["printer_label"],
@@ -328,6 +342,35 @@ class Worker:
         except PrintGuardError as exc:
             log.warning("no current frame for monitor %s: %s", monitor["id"], exc)
         return photos
+
+    def _prefetch(self, cfg, monitors, printers) -> None:
+        """Starts fetching the sliced file of every Bambu Lab print that is running, so checks find it ready."""
+        if self.previews is None or not cfg["model_preview"]:
+            return
+        for monitor in monitors:
+            printer = printers.get(monitor.get("printer_id"))
+            host = printer_host(printer)
+            code = cfg["printer_codes"].get(monitor.get("printer_id") or "")
+            state = (printer or {}).get("device_state") or {}
+            if host and code and state.get("status") in ("printing", "preparing") and state.get("job"):
+                self.previews.prefetch(printer["id"], host, state["job"], code)
+
+    def _preview_photos(self, cfg, monitor, printer, settings) -> list[Photo]:
+        """The drawing of the sliced print and the slicer's picture, when they can be had."""
+        if self.previews is None or not cfg["model_preview"] or printer is None:
+            return []
+        host = printer_host(printer)
+        code = cfg["printer_codes"].get(printer.get("id") or "")
+        ctx = _context(monitor, printer, monitor["id"])
+        if not (host and code and ctx["job"]):
+            return []
+        try:
+            return self.previews.photos(
+                printer["id"], host, ctx["job"], code, ctx["progress"], view=(settings["view_azimuth"], settings["view_elevation"])
+            )
+        except Exception:  # the preview is a help, never a reason for a check to fail
+            log.exception("model preview failed")
+            return []
 
     def _ask(self, cfg, photos: Sequence[Photo], prompt: str) -> Verdict:
         self.store.state["ai_runs"].append(self._clock())
@@ -402,21 +445,23 @@ class Worker:
             jpeg = client.frame(monitor["camera_id"]) if monitor.get("camera_id") else None
             if not jpeg:
                 raise ValueError("the camera has no frame right now")
-            photo = Photo("current", jpeg, f"the latest frame, taken at {_clock_time(self._clock())}")
+            settings = monitor_settings(cfg, monitor_id)
+            photos = [Photo("current", jpeg, f"the latest frame, taken at {_clock_time(self._clock())}")]
+            photos += self._preview_photos(cfg, monitor, printer, settings)
             ctx = _context(monitor, printer, monitor_id)
             prompt = build_prompt(
-                [photo],
+                photos,
                 printer=ctx["printer_label"],
                 job=ctx["job"],
                 progress=ctx["progress"],
-                notes=monitor_settings(cfg, monitor_id)["notes"],
+                notes=settings["notes"],
                 test=True,
             )
-            verdict = self._ask(cfg, [photo], prompt)
+            verdict = self._ask(cfg, photos, prompt)
             self.store.save_state()
             record = self._record("test", monitor, printer, monitor_id, [], verdict=verdict)
             record["action"] = "none"
-            return self.store.add_check(record, {"current": jpeg}, cfg["keep_checks"])
+            return self.store.add_check(record, {photo.name: photo.jpeg for photo in photos}, cfg["keep_checks"])
 
     def test_notify(self) -> None:
         notifier = self._make_notifier(self.settings.get())
@@ -465,12 +510,17 @@ class Worker:
                     "watching": bool(monitor.get("watching")),
                     "printer_on": printer_on(monitor, printer),
                     "camera_id": monitor.get("camera_id"),
+                    "printer_id": monitor.get("printer_id"),
                     "ai_check": settings["ai_check"],
                     "notes": settings["notes"],
                     "pending": len(entry.get("pending", [])),
                     "next_check_at": entry.get("next_check_at") or None,
                     "score": _number((monitor.get("result") or {}).get("score")),
                     "threshold": _number(monitor.get("threshold")),
+                    "provider": (printer or {}).get("provider"),
+                    "code_set": bool(cfg["printer_codes"].get(monitor.get("printer_id") or "")),
+                    "preview": self.previews.status(printer["id"]) if self.previews and printer else None,
+                    "view": [settings["view_azimuth"], settings["view_elevation"]],
                 }
             )
         return rows

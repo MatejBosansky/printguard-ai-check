@@ -10,6 +10,7 @@ ARG CLAUDE_CODE_VERSION=
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl tini tzdata \
  && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir "numpy>=2,<3" "pillow>=11,<13" \
  && groupadd -o -g "${GID}" app \
  && useradd -o -m -u "${UID}" -g "${GID}" -s /bin/bash app \
  && mkdir -p /data \

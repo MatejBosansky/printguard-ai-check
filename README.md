@@ -14,6 +14,8 @@ Claude runs through the Claude Code CLI signed in with **your own Claude subscri
    - `unsure` goes to Pushbullet too, unless you turn that off.
    - `ok` is only logged.
 
+For Bambu Lab printers Claude can also see a drawing of the sliced print at the current progress, supports included. See [Model preview](#model-preview-bambu-lab-printers).
+
 Safety nets:
 
 - **3-minute guard.** Claude checks one printer at most once every 3 minutes. Alerts in between wait, and the next check covers them.
@@ -48,6 +50,25 @@ Expect notifications to arrive up to about 1 to 1.5 minutes after PrintGuard's a
 5. For each printer, describe the camera view in **Notes for the AI**. For example, mention a logo on the build plate or strong reflections. This helps Claude ignore what is normal for that camera.
 
 To update, run `./install.sh` again, then `docker compose up -d` (in Portainer: Update the stack, without re-pulling the image).
+
+## Model preview (Bambu Lab printers)
+
+Tree supports, support interfaces and thin features can look like spaghetti in a photo. To tell them apart, Claude also gets a drawing of what the printer has been told to build up to now:
+
+1. When a print starts, the service downloads the print's sliced file from the printer. A Bambu Lab printer keeps the `.gcode.3mf` of every print in the root of its storage under the job's name and serves it over FTPS (port 990, user `bblp`, the printer's access code). This works in cloud mode too.
+2. It reads the extrusion moves out of the gcode once per print. A 17 MB gcode takes well under a second on a laptop.
+3. For each check it draws the moves printed up to the progress the printer reports, from two viewpoints:
+   - parts in grey, supports in orange and a prime tower in purple;
+   - the newest layers in red;
+   - what is still to come, faintly behind.
+4. The drawing and the slicer's own picture of the finished plate are passed to Claude with the camera photos.
+
+Nothing is sliced on the server; the file on the printer is already sliced. To turn it on:
+
+- Enter the printer's access code on its card under **Printers**. It is shown on the printer under its network settings.
+- The first view's angle can be set per printer. The default is left of the plate's centre and from above, like the chamber camera of an H2C.
+
+If anything fails, for example a wrong code, a file that can't be found or a print started from a USB stick, the check goes on with the photos only, and the card shows why.
 
 ## Signing in to Claude
 
@@ -85,6 +106,7 @@ Everything is set in the web UI and saved to `data/config.json`.
 | Notify when the AI is unsure | on | |
 | Notify when the AI check fails | on | The alert is forwarded unchecked |
 | Attach the photo | on | The latest frame, or the alert photo if there is none |
+| Show Claude a drawing of the sliced print | on | Bambu Lab printers with an access code set on their card |
 | Checks to keep in the log | 200 | Older checks and their photos are deleted |
 
 Each printer also has an **AI check** switch: with it off, alerts are forwarded unchecked. It also has **Notes for the AI**, which are added to the prompt.
@@ -112,7 +134,7 @@ python3 -m unittest discover -s tests -t .
 DATA_DIR=./data PORT=8031 PRINTGUARD_URL=http://192.168.1.10:8010 python3 -m app
 ```
 
-The service uses only the Python standard library (3.12+) and needs the `claude` CLI on `PATH` for real checks.
+The service needs Python 3.12+ with numpy and Pillow (for the model preview) and the `claude` CLI on `PATH` for real checks.
 
 ## License
 

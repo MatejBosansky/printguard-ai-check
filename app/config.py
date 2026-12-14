@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 SECRET_KEYS = ("printguard_token", "claude_oauth_token", "pushbullet_token")
 EFFORTS = ("low", "medium", "high")
-BOOL_KEYS = ("enabled", "notify_unsure", "notify_ai_errors", "attach_photo")
+BOOL_KEYS = ("enabled", "notify_unsure", "notify_ai_errors", "attach_photo", "model_preview")
 INT_RANGES: dict[str, tuple[int, int]] = {
     "idle_interval_min": (1, 120),
     "active_interval_s": (15, 600),
@@ -33,8 +33,10 @@ SECRET_LABELS = {
 CLAUDE_TOKEN_RE = re.compile(r"^sk-ant-oat\d+-[A-Za-z0-9_\-]{20,}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9._\-\[\]]{1,64}$")
 MONITOR_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+ACCESS_CODE_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
 URL_RE = re.compile(r"^https?://[^\s/]+(/\S*)?$")
 MAX_NOTES = 2000
+VIEW_RANGES = {"view_azimuth": (-90.0, 90.0), "view_elevation": (5.0, 85.0)}
 
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
@@ -49,8 +51,10 @@ DEFAULTS: dict[str, Any] = {
     "notify_unsure": True,
     "notify_ai_errors": True,
     "attach_photo": True,
+    "model_preview": True,
     "keep_checks": 200,
     "monitors": {},
+    "printer_codes": {},
     "printguard_token": "",
     "claude_oauth_token": "",
     "pushbullet_token": "",
@@ -84,7 +88,7 @@ def secret_problem(key: str, value: str) -> str | None:
 
 def monitor_settings(cfg: Mapping[str, Any], monitor_id: str) -> dict[str, Any]:
     """Returns one monitor's settings with defaults filled in."""
-    return {"ai_check": True, "notes": "", **cfg.get("monitors", {}).get(monitor_id, {})}
+    return {"ai_check": True, "notes": "", "view_azimuth": -35.0, "view_elevation": 30.0, **cfg.get("monitors", {}).get(monitor_id, {})}
 
 
 def apply_patch(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
@@ -133,6 +137,8 @@ def apply_patch(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
                 raise ValueError(f"{key} must be text")
         elif key == "monitors":
             cfg["monitors"] = _patch_monitors(cfg.get("monitors", {}), value)
+        elif key == "printer_codes":
+            cfg["printer_codes"] = _patch_codes(cfg.get("printer_codes", {}), value)
         else:
             raise ValueError(f"unknown setting {key!r}")
     return cfg
@@ -156,6 +162,11 @@ def _patch_monitors(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
                 if not isinstance(value, bool):
                     raise ValueError("ai_check must be true or false")
                 entry[key] = value
+            elif key in VIEW_RANGES:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+                    raise ValueError(f"{key} must be a number")
+                low, high = VIEW_RANGES[key]
+                entry[key] = float(min(max(value, low), high))
             elif key == "notes":
                 if not isinstance(value, str):
                     raise ValueError("notes must be text")
@@ -166,6 +177,27 @@ def _patch_monitors(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
                 raise ValueError(f"unknown monitor setting {key!r}")
         monitors[monitor_id] = entry
     return monitors
+
+
+def _patch_codes(current: Mapping[str, Any], patch: Any) -> dict[str, str]:
+    """Sets (text), keeps (empty text) or removes (None) printers' access codes."""
+    if not isinstance(patch, dict):
+        raise ValueError("printer_codes must be an object")
+    codes = dict(current)
+    for printer_id, value in patch.items():
+        if not isinstance(printer_id, str) or not MONITOR_ID_RE.match(printer_id):
+            raise ValueError(f"invalid printer id {printer_id!r}")
+        if value is None:
+            codes.pop(printer_id, None)
+        elif isinstance(value, str):
+            cleaned = clean_secret(value)
+            if cleaned:
+                if not ACCESS_CODE_RE.match(cleaned):
+                    raise ValueError("The printer access code is the 8 letters or digits shown on the printer under network settings")
+                codes[printer_id] = cleaned
+        else:
+            raise ValueError("an access code must be text")
+    return codes
 
 
 class Settings:
@@ -199,6 +231,7 @@ class Settings:
         problems = {key: secret_problem(key, clean_secret(str(cfg.get(key) or ""))) for key in SECRET_KEYS}
         cfg["secret_problems"] = {key: problem for key, problem in problems.items() if problem}
         secrets = {key: bool(cfg.pop(key)) for key in SECRET_KEYS}
+        cfg["printer_codes_set"] = {pid: True for pid, code in (cfg.pop("printer_codes", None) or {}).items() if code}
         if not secrets["claude_oauth_token"] and self._env.get("CLAUDE_CODE_OAUTH_TOKEN"):
             secrets["claude_oauth_token"] = True
         cfg["secrets"] = secrets

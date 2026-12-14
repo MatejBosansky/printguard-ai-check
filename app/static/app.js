@@ -17,6 +17,7 @@ const FIELDS = [
   { key: "model", type: "text", label: "Claude model", list: ["opus", "sonnet", "haiku"], help: "An alias (opus, sonnet, haiku) or a full model ID." },
   { key: "effort", type: "select", label: "Effort" },
   { key: "ai_timeout_s", type: "int", label: "Timeout (seconds)" },
+  { key: "model_preview", type: "bool", label: "Show Claude a drawing of the sliced print (Bambu Lab printers)", help: "Once per print the service downloads the print's sliced file from the printer and draws what should be on the plate, supports included. Set the printer's access code on its card under Printers." },
   { key: "claude_oauth_token", type: "secret", label: "Claude Code token", help: "Run “claude setup-token” on a computer where you are signed in to your Claude subscription, then paste the token here." },
 
   { section: "Notifications" },
@@ -37,6 +38,13 @@ const ACTIONS = {
   not_configured: "Not sent: Pushbullet token missing",
   notify_failed: "Notification failed",
   none: "Test only",
+};
+
+const IMAGE_LABELS = {
+  alert: ["alert", "Photo that triggered the alert"],
+  current: ["latest", "Latest photo"],
+  expected: ["sliced", "Drawing of the sliced print at this progress"],
+  finished: ["finished", "The slicer's picture of the finished parts"],
 };
 
 const state = { settings: null, status: null, checks: [] };
@@ -128,14 +136,14 @@ function renderMonitors(rows, now) {
   const box = $("monitors");
   if (!rows.length) {
     monitorCards.clear();
-    box.replaceChildren(h("p", { class: "muted", text: state.status.mode === "paused" ? "The service is paused." : "No monitors found in PrintGuard yet." }));
+    box.replaceChildren(h("p", { class: "muted placeholder", text: state.status.mode === "paused" ? "The service is paused." : "No monitors found in PrintGuard yet." }));
     return;
   }
   const ids = new Set(rows.map((row) => row.id));
   for (const [id, card] of monitorCards) {
     if (!ids.has(id)) { card.root.remove(); monitorCards.delete(id); }
   }
-  if (box.querySelector("p.muted")) box.replaceChildren();
+  if (box.querySelector(":scope > p.placeholder")) box.replaceChildren();
   for (const row of rows) {
     let card = monitorCards.get(row.id);
     if (!card) {
@@ -164,6 +172,32 @@ function buildMonitorCard(row) {
     await saveMonitor(row.id, { notes: card.notes.value }, saveNotes);
     card.notesDirty = false;
   });
+  card.code = h("input", { type: "password", autocomplete: "new-password", spellcheck: "false", placeholder: "Printer access code" });
+  const saveCode = h("button", { type: "button", class: "secondary small", text: "Save code" });
+  saveCode.addEventListener("click", async () => {
+    if (!card.code.value.trim()) return;
+    await saveSettingsPatch({ printer_codes: { [card.printerId]: card.code.value.trim() } }, saveCode);
+    card.code.value = "";
+  });
+  card.removeCode = h("button", { type: "button", class: "secondary small", text: "Remove" });
+  card.removeCode.addEventListener("click", () => {
+    if (window.confirm("Remove the saved access code of this printer?")) saveSettingsPatch({ printer_codes: { [card.printerId]: null } }, card.removeCode);
+  });
+  card.previewLine = h("p", { class: "line small" });
+  card.azimuth = h("input", { type: "number", min: -90, max: 90, step: 5, class: "narrow" });
+  card.elevation = h("input", { type: "number", min: 5, max: 85, step: 5, class: "narrow" });
+  const saveView = h("button", { type: "button", class: "secondary small", text: "Save view" });
+  saveView.addEventListener("click", async () => {
+    await saveMonitor(row.id, { view_azimuth: Number(card.azimuth.value), view_elevation: Number(card.elevation.value) }, saveView);
+    card.viewDirty = false;
+  });
+  for (const input of [card.azimuth, card.elevation]) input.addEventListener("input", () => { card.viewDirty = true; });
+  card.bambu = h("div", { class: "stack-box" },
+    h("p", { class: "label", text: "Model preview" }),
+    card.previewLine,
+    h("div", { class: "with-button" }, card.code, saveCode, card.removeCode),
+    h("div", { class: "with-button small" }, "Camera angle: left/right", card.azimuth, "\u00b0, height", card.elevation, "\u00b0", saveView),
+    h("p", { class: "help", text: "The access code is shown on the printer under its network settings. The angle sets the first view of the drawing; negative is left of the plate's centre." }));
   card.test = h("button", { type: "button", class: "secondary", text: "Test AI on the current frame" });
   card.test.addEventListener("click", () => testAi(row.id, card.test));
   card.root = h("article", { class: "card" },
@@ -171,6 +205,7 @@ function buildMonitorCard(row) {
     card.line, card.bar, card.score, card.queue,
     h("label", { class: "inline", for: `ai-${row.id}` }, card.toggle, " Check this printer's alerts with AI"),
     h("label", { class: "stack" }, "Notes for the AI about this camera view", card.notes),
+    card.bambu,
     h("div", { class: "card-actions" }, saveNotes, card.test),
   );
   return card;
@@ -198,8 +233,42 @@ function updateMonitorCard(card, row, now) {
   if (row.next_check_at && row.next_check_at > now) queue.push(`next AI check allowed ${relative(row.next_check_at, now)}`);
   card.queue.textContent = queue.join(" · ");
   card.queue.hidden = !queue.length;
+  card.printerId = row.printer_id;
+  card.bambu.hidden = row.provider !== "bambu";
+  card.previewLine.textContent = previewText(row);
+  card.previewLine.className = `line small ${row.preview && row.preview.state === "error" ? "bad-text" : ""}`;
+  card.removeCode.hidden = !row.code_set;
+  card.code.placeholder = row.code_set ? "Access code saved. Type a new one to replace it." : "Printer access code";
+  if (!card.viewDirty && row.view && document.activeElement !== card.azimuth && document.activeElement !== card.elevation) {
+    card.azimuth.value = row.view[0];
+    card.elevation.value = row.view[1];
+  }
   if (document.activeElement !== card.toggle) card.toggle.checked = row.ai_check;
   if (!card.notesDirty && document.activeElement !== card.notes) card.notes.value = row.notes || "";
+}
+
+function previewText(row) {
+  if (row.provider !== "bambu") return "";
+  if (state.settings && !state.settings.model_preview) return "Off in Settings, so Claude sees only the camera.";
+  if (!row.code_set) return "Enter the printer's access code so Claude also sees a drawing of the sliced print.";
+  const p = row.preview;
+  if (!p) return "Ready: the sliced file is fetched when the next print starts.";
+  if (p.state === "fetching") return `Downloading the sliced file of \u201c${p.job}\u201d\u2026`;
+  if (p.state === "ready") return `Ready for \u201c${p.job}\u201d: ${p.moves.toLocaleString("en-GB")} moves, ${p.supports ? "with supports" : "no supports"}, ${p.height} mm tall.`;
+  return `Failed for \u201c${p.job}\u201d: ${p.error}`;
+}
+
+async function saveSettingsPatch(patch, control) {
+  control.disabled = true;
+  try {
+    state.settings = await api("/api/settings", "PUT", patch);
+    toast("Saved", "good");
+    setTimeout(refreshStatus, 800);
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    control.disabled = false;
+  }
 }
 
 async function saveMonitor(id, patch, control) {
@@ -258,10 +327,12 @@ function renderChecks() {
 
 function checkRow(check) {
   const [label, tone] = checkBadge(check);
-  const thumbs = (check.images || []).map((name) =>
-    h("a", { href: `/api/checks/${check.id}/${name}.jpg`, target: "_blank", rel: "noopener", class: "thumb", title: name === "alert" ? "Photo that triggered the alert" : "Latest photo" },
-      h("img", { src: `/api/checks/${check.id}/${name}.jpg`, alt: name, loading: "lazy" }),
-      h("span", { text: name === "alert" ? "alert" : "latest" })));
+  const thumbs = (check.images || []).map((name) => {
+    const [label, title] = IMAGE_LABELS[name] || [name, name];
+    return h("a", { href: `/api/checks/${check.id}/${name}.jpg`, target: "_blank", rel: "noopener", class: "thumb", title },
+      h("img", { src: `/api/checks/${check.id}/${name}.jpg`, alt: label, loading: "lazy" }),
+      h("span", { text: label }));
+  });
   const details = [];
   if (check.alerts) details.push(`${check.alerts} alert${check.alerts === 1 ? "" : "s"}${typeof check.top_score === "number" ? `, top score ${check.top_score.toFixed(2)}` : ""}`);
   if (typeof check.confidence === "number") details.push(`${pct(check.confidence)} sure`);

@@ -17,6 +17,17 @@ class FirstPoll(WorkerCase):
         self.assertEqual(self.store.state["last_alert_ts"], START - 300)
 
 
+class Downtime(WorkerCase):
+    def test_alerts_from_a_long_downtime_are_ignored(self):
+        self.worker.tick()
+        self.clock.advance(3 * 3600)  # the service was down for three hours
+        self.pg.add_alert("m1", self.clock.t - 2 * 3600)
+        self.pg.add_alert("m1", self.clock.t - 30)
+        self.worker.tick()
+        self.assertEqual(len(self.ai.calls), 1)
+        self.assertEqual(self.checks()[0]["alerts"], 1)
+
+
 class Intervals(WorkerCase):
     def test_polls_every_minute_while_a_print_is_watched(self):
         self.assertEqual(self.worker.tick(), 60)

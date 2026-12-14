@@ -19,7 +19,7 @@ import time
 from typing import Any, Mapping
 
 CHECK_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
-IMAGE_NAMES = ("alert", "current")
+IMAGE_NAMES = ("alert", "current", "expected", "finished")
 
 
 def _write_json(path: str, data: Any) -> None:
