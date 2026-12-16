@@ -9,6 +9,7 @@ import zipfile
 import numpy as np
 from PIL import Image
 
+from app import cameras
 from app import toolpath as tp
 from app.previews import PreviewError, Previews, pick_file, printer_host, read_sliced_file
 from app.verifier import Photo
@@ -120,6 +121,40 @@ class Render(unittest.TestCase):
         self.assertLessEqual(max(image.size), 640)
 
 
+class CameraView(unittest.TestCase):
+    def test_presets_follow_the_printer_model(self):
+        cases = {
+            ("bambu", "H2C"): "bambu-h2", ("bambu", "H2D"): "bambu-h2", ("bambu", "X1C"): "bambu-x1",
+            ("bambu", "P1S"): "bambu-p1", ("bambu", "P2S"): "bambu-p2", ("bambu", "A1"): "bambu-a1",
+            ("bambu", "A1 mini"): "bambu-a1-mini", ("prusa", "Core One"): "prusa-core-one",
+            ("prusa", "MK4S"): "prusa-mk4", ("prusa", "XL"): "prusa-xl", ("prusa", "MINI+"): "prusa-mini",
+            ("klipper", "Voron"): "front-left-drop",
+        }
+        for (provider, model), preset in cases.items():
+            with self.subTest(model=model):
+                self.assertEqual(cameras.auto_preset({"provider": provider, "model": model}), preset)
+        self.assertEqual(cameras.auto_preset(None), "front-left-drop")
+
+    def test_resolve(self):
+        h2c = {"provider": "bambu", "model": "H2C"}
+        camera, preset = cameras.resolve({"preset": "auto"}, h2c)
+        self.assertEqual(preset, "bambu-h2")
+        self.assertTrue(camera.bed_drops)
+        camera, preset = cameras.resolve({"preset": "prusa-mk4"}, h2c)
+        self.assertEqual((preset, camera.bed_drops), ("prusa-mk4", False))
+        camera, preset = cameras.resolve({"preset": "custom", "yaw": 10.0, "bed_drops": False}, h2c)
+        self.assertEqual((preset, camera.yaw, camera.bed_drops, camera.hfov), ("custom", 10.0, False, cameras.PRESETS["bambu-h2"].camera.hfov))
+
+    def test_the_camera_view_has_the_photo_shape_and_follows_the_sinking_bed(self):
+        path = tp.parse_gcode(io.BytesIO(GCODE))
+        camera = cameras.Camera(-60, 10, 30, 55, -15, 0, 76, -0.25, True)
+        image = Image.open(io.BytesIO(tp.render(path, 60, camera=camera, crop=(0.1, 0, 0.8, 1), full_aspect=1.6)))
+        self.assertEqual(image.size, (int(round(540 * 1.6 * 0.8)) + 640 + 6, 540 + 34))
+        sinking = tp._pinhole(camera, np.array([[100.0, 100.0, 0.0]]), 50.0, 1.6, (0, 0, 1, 1), (100, 100))
+        fixed = tp._pinhole(cameras.Camera(-60, 10, 30, 55, -15, 0, 76, -0.25, False), np.array([[100.0, 100.0, 0.0]]), 50.0, 1.6, (0, 0, 1, 1), (100, 100))
+        self.assertGreater(sinking[1][0], fixed[1][0])  # a plate 50 mm further down shows lower in the picture
+
+
 class Files(unittest.TestCase):
     def test_pick_file(self):
         names = ["Hose adapter_Plate 1.gcode.3mf", "Cube.gcode.3mf", "timelapse",
@@ -218,8 +253,8 @@ class FakePreviews:
     def prefetch(self, printer_id, host, job, code):
         self.prefetched.append((printer_id, host, job, code))
 
-    def photos(self, printer_id, host, job, code, progress, view=None, wait_s=90.0):
-        self.asked.append((printer_id, job, progress, view))
+    def photos(self, printer_id, host, job, code, progress, camera=None, crop=None, reference=None, wait_s=90.0):
+        self.asked.append((printer_id, job, progress, camera, crop, reference))
         return [Photo("expected", b"drawing", "a drawing of the sliced print")]
 
     def status(self, printer_id):
@@ -251,7 +286,11 @@ class WorkerPreview(WorkerCase):
         photos, prompt, _ = self.ai.calls[0]
         self.assertEqual([p.name for p in photos], ["alert", "current", "expected"])
         self.assertIn("comes from the sliced print file", prompt)
-        self.assertEqual(self.previews.asked[0], ("p1", "Benchy", 40.0, (-35.0, 30.0)))
+        printer_id, job, progress, camera, crop, reference = self.previews.asked[0]
+        self.assertEqual((printer_id, job, progress), ("p1", "Benchy", 40.0))
+        self.assertEqual(camera, cameras.PRESETS["bambu-h2"].camera)
+        self.assertEqual(crop, (0.1, 0.0, 0.8, 1.0))
+        self.assertEqual(reference, b"current-c1")
         self.assertIn("expected", self.checks()[0]["images"])
         self.assertEqual(self.worker.status()["monitors"][0]["preview"]["state"], "ready")
         self.assertTrue(self.worker.status()["monitors"][0]["code_set"])

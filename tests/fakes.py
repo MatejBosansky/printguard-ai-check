@@ -74,6 +74,10 @@ class FakePrintGuard:
         self._check("printers")
         return copy.deepcopy(self.printers_list)
 
+    def cameras(self):
+        self._check("cameras")
+        return [{"id": "c1", "crop": {"x": 0.1, "y": 0.0, "w": 0.8, "h": 1.0}}, {"id": "c2", "crop": None}]
+
     def events(self):
         self._check("events")
         return copy.deepcopy(self.events_list)

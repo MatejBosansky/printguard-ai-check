@@ -30,6 +30,9 @@ class PrintGuard:
     def printers(self) -> list[dict[str, Any]]:
         return self._json("/printers")
 
+    def cameras(self) -> list[dict[str, Any]]:
+        return self._json("/cameras")
+
     def events(self) -> list[dict[str, Any]]:
         """The hub's last 100 alerts, warnings and errors."""
         return self._json("/events")

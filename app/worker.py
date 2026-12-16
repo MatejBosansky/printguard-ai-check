@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .config import Settings, monitor_settings
 from .notifier import NotifyError, Pushbullet
+from . import cameras
 from .previews import Previews, printer_host
 from .printguard import PrintGuard, PrintGuardError
 from .store import Store
@@ -34,6 +35,10 @@ log = logging.getLogger(__name__)
 HOUR_S = 3600.0
 SNAP_MATCH_S = 5.0
 STALE_S = 900.0
+MAX_RETRIES = 3
+"""How often a failed AI check is tried again (when on_error is "retry") before the alert is sent unchecked."""
+RECHECK_AFTER_S = 180.0
+"""The least wait before an unsure verdict is checked again (when on_unsure is "recheck")."""
 """Alerts older than this (or two idle intervals, if longer) when first read are ignored, e.g. after downtime."""
 PROVIDERS = {
     "bambu": "Bambu Lab",
@@ -237,13 +242,16 @@ class Worker:
                 stale += 1  # from before the service was down or paused: too old to act on
                 continue
             monitor_id = alert["monitor_id"]
-            item = {"ts": float(alert["ts"]), "score": _number(alert.get("score"))}
-            if monitor_id in watched:
+            monitor = by_id.get(monitor_id)
+            printer = printers.get(monitor.get("printer_id")) if monitor else None
+            progress = _context(monitor, printer, monitor_id)["progress"] if printer else None
+            item = {"ts": float(alert["ts"]), "score": _number(alert.get("score")), "progress": progress}
+            if monitor_id in watched and cfg["skip_zero_progress"] and progress == 0:
+                self._skip(cfg, monitor, printer, monitor_id, [item], "the print was at 0%: heating and levelling, nothing printed yet")
+            elif monitor_id in watched:
                 self.store.monitor(monitor_id)["pending"].append(item)
                 log.info("alert on monitor %s, score %s", monitor_id, item["score"])
             else:
-                monitor = by_id.get(monitor_id)
-                printer = printers.get(monitor.get("printer_id")) if monitor else None
                 self._skip(cfg, monitor, printer, monitor_id, [item], "the print was no longer running when the alert was read")
         if stale:
             log.info("ignored %d alerts older than %.0f minutes", stale, (self._clock() - stale_before) / 60)
@@ -257,28 +265,52 @@ class Worker:
         printer = printers.get(monitor.get("printer_id")) if monitor else None
         if monitor is None or monitor_id not in watched:
             self._skip(cfg, monitor, printer, monitor_id, pending, "the print ended before the check")
-            entry["pending"] = []
+            self._settle(entry, 0.0)
             return
         if self._clock() < entry["next_check_at"]:
             return
         settings = monitor_settings(cfg, monitor_id)
+        guard = cfg["min_check_interval_min"] * 60.0
         if not settings["ai_check"]:
             self._forward(cfg, client, monitor, printer, pending, "AI check is off for this printer")
         elif self.runs_last_hour() >= cfg["max_checks_per_hour"]:
-            self._forward(cfg, client, monitor, printer, pending, f"the limit of {cfg['max_checks_per_hour']} AI checks per hour was reached")
-        else:
-            self._ai_check(cfg, client, monitor, printer, settings, pending)
+            why = f"the limit of {cfg['max_checks_per_hour']} AI checks per hour was reached"
+            if cfg["on_limit"] == "wait":
+                entry["next_check_at"] = self._next_free_check(cfg["max_checks_per_hour"])
+                entry["waiting"] = "limit"
+                return
+            if cfg["on_limit"] == "send":
+                self._forward(cfg, client, monitor, printer, pending, why)
+            else:
+                self._skip(cfg, monitor, printer, monitor_id, pending, why)
+        elif not self._ai_check(cfg, client, monitor, printer, settings, pending, entry):
+            return  # kept for a retry or a recheck, which _ai_check scheduled
+        self._settle(entry, guard)
+
+    def _settle(self, entry: dict[str, Any], guard_s: float) -> None:
+        """Clears a monitor's handled alerts and starts its guard."""
         entry["pending"] = []
-        entry["next_check_at"] = self._clock() + cfg["min_check_interval_min"] * 60.0
+        entry["retries"] = 0
+        entry["recheck"] = False
+        entry["waiting"] = None
+        entry["next_check_at"] = self._clock() + guard_s
+
+    def _next_free_check(self, limit: int) -> float:
+        """When the oldest AI run that counts against the hourly limit drops out of the hour."""
+        runs = sorted(t for t in self.store.state["ai_runs"] if self._clock() - t < HOUR_S)
+        if len(runs) < limit:
+            return self._clock()
+        return runs[len(runs) - limit] + HOUR_S + 1.0
 
     # Checks
 
-    def _ai_check(self, cfg, client, monitor, printer, settings, pending) -> None:
+    def _ai_check(self, cfg, client, monitor, printer, settings, pending, entry) -> bool:
+        """Checks the newest pending alert; returns False when the alerts are kept for a retry or a recheck."""
         newest = max(pending, key=lambda a: a["ts"])
         photos = self._photos(client, monitor, newest)
         ctx = _context(monitor, printer, monitor["id"])
         if photos:
-            photos = photos + self._preview_photos(cfg, monitor, printer, settings)
+            photos = photos + self._preview_photos(cfg, client, monitor, printer, settings, photos)
             prompt = build_prompt(
                 photos,
                 printer=ctx["printer_label"],
@@ -291,21 +323,41 @@ class Worker:
         else:
             verdict = Verdict(error="PrintGuard had no photo for this alert")
         record = self._record("ai", monitor, printer, monitor["id"], pending, verdict=verdict)
+        if entry.get("recheck"):
+            record["note"] = "second look after an unsure verdict"
         images = {photo.name: photo.jpeg for photo in photos}
+        log.info("monitor %s: verdict %s, %s", monitor["id"], verdict.verdict or "error", verdict.reason or verdict.error)
+        guard = cfg["min_check_interval_min"] * 60.0
+        keep = None  # the state a monitor waits in when the alerts are kept
+        notify, title = False, ""
         if verdict.error:
-            notify, title = cfg["notify_ai_errors"], "PrintGuard alert (AI check failed)"
+            title = "PrintGuard alert (AI check failed)"
+            if cfg["on_error"] == "retry" and entry.get("retries", 0) < MAX_RETRIES:
+                entry["retries"] = entry.get("retries", 0) + 1
+                keep, record["action"] = "retry", "retry_later"
+            else:
+                notify = cfg["on_error"] != "log"
+                if cfg["on_error"] == "retry":
+                    title = f"PrintGuard alert (AI check failed {MAX_RETRIES + 1} times)"
         elif verdict.verdict == "failure":
             notify, title = True, "Print failure"
         elif verdict.verdict == "unsure":
-            notify, title = cfg["notify_unsure"], "Possible print problem"
-        else:
-            notify, title = False, ""
-        log.info("monitor %s: verdict %s, %s", monitor["id"], verdict.verdict or "error", verdict.reason or verdict.error)
+            title = "Possible print problem"
+            if cfg["on_unsure"] == "recheck" and not entry.get("recheck"):
+                entry["recheck"] = True
+                keep, record["action"] = "recheck", "recheck_later"
+            else:
+                notify = cfg["on_unsure"] != "log"
         if notify:
             self._notify(cfg, record, f"{title}: {ctx['printer_name']}", images)
-        else:
+        elif record["action"] is None:
             record["action"] = "suppressed"
         self.store.add_check(record, images, cfg["keep_checks"])
+        if keep:
+            entry["waiting"] = keep
+            entry["next_check_at"] = self._clock() + max(guard, RECHECK_AFTER_S)
+            return False
+        return True
 
     def _forward(self, cfg, client, monitor, printer, pending, why: str) -> None:
         newest = max(pending, key=lambda a: a["ts"])
@@ -355,7 +407,7 @@ class Worker:
             if host and code and state.get("status") in ("printing", "preparing") and state.get("job"):
                 self.previews.prefetch(printer["id"], host, state["job"], code)
 
-    def _preview_photos(self, cfg, monitor, printer, settings) -> list[Photo]:
+    def _preview_photos(self, cfg, client, monitor, printer, settings, photos) -> list[Photo]:
         """The drawing of the sliced print and the slicer's picture, when they can be had."""
         if self.previews is None or not cfg["model_preview"] or printer is None:
             return []
@@ -365,12 +417,29 @@ class Worker:
         if not (host and code and ctx["job"]):
             return []
         try:
+            camera, _ = cameras.resolve(settings.get("camera"), printer)
+            reference = next((p.jpeg for p in photos if p.name == "current"), None) or next((p.jpeg for p in photos), None)
             return self.previews.photos(
-                printer["id"], host, ctx["job"], code, ctx["progress"], view=(settings["view_azimuth"], settings["view_elevation"])
+                printer["id"], host, ctx["job"], code, ctx["progress"],
+                camera=camera, crop=self._camera_crop(client, monitor.get("camera_id")), reference=reference,
             )
         except Exception:  # the preview is a help, never a reason for a check to fail
             log.exception("model preview failed")
             return []
+
+    @staticmethod
+    def _camera_crop(client, camera_id) -> tuple[float, float, float, float]:
+        """PrintGuard's crop of a camera as fractions (x, y, w, h); the whole frame when unknown."""
+        try:
+            for camera in client.cameras() or []:
+                crop = camera.get("crop") if isinstance(camera, dict) and camera.get("id") == camera_id else None
+                if isinstance(crop, dict):
+                    values = tuple(float(crop.get(k, d)) for k, d in (("x", 0), ("y", 0), ("w", 1), ("h", 1)))
+                    if values[2] > 0 and values[3] > 0:
+                        return values
+        except (PrintGuardError, TypeError, ValueError):
+            pass
+        return (0.0, 0.0, 1.0, 1.0)
 
     def _ask(self, cfg, photos: Sequence[Photo], prompt: str) -> Verdict:
         self.store.state["ai_runs"].append(self._clock())
@@ -447,7 +516,7 @@ class Worker:
                 raise ValueError("the camera has no frame right now")
             settings = monitor_settings(cfg, monitor_id)
             photos = [Photo("current", jpeg, f"the latest frame, taken at {_clock_time(self._clock())}")]
-            photos += self._preview_photos(cfg, monitor, printer, settings)
+            photos += self._preview_photos(cfg, client, monitor, printer, settings, photos)
             ctx = _context(monitor, printer, monitor_id)
             prompt = build_prompt(
                 photos,
@@ -486,6 +555,16 @@ class Worker:
         status["now"] = now
         return status
 
+    @staticmethod
+    def _camera_row(settings, printer) -> dict[str, Any]:
+        camera, preset = cameras.resolve(settings.get("camera"), printer)
+        return {
+            "choice": (settings.get("camera") or {}).get("preset", "auto"),
+            "preset": preset,
+            "auto": cameras.auto_preset(printer),
+            **camera.as_dict(),
+        }
+
     def _update_status(self, **changes: Any) -> None:
         with self._status_lock:
             self._status.update(changes)
@@ -514,13 +593,14 @@ class Worker:
                     "ai_check": settings["ai_check"],
                     "notes": settings["notes"],
                     "pending": len(entry.get("pending", [])),
+                    "waiting": entry.get("waiting"),
                     "next_check_at": entry.get("next_check_at") or None,
                     "score": _number((monitor.get("result") or {}).get("score")),
                     "threshold": _number(monitor.get("threshold")),
                     "provider": (printer or {}).get("provider"),
                     "code_set": bool(cfg["printer_codes"].get(monitor.get("printer_id") or "")),
                     "preview": self.previews.status(printer["id"]) if self.previews and printer else None,
-                    "view": [settings["view_azimuth"], settings["view_elevation"]],
+                    "camera": self._camera_row(settings, printer),
                 }
             )
         return rows

@@ -339,17 +339,126 @@ def _splat(pixels, points, colors, camera, to_pixels, flat_color, dot: int) -> N
 
 
 DEFAULT_VIEW = (-35.0, 30.0)
-"""Azimuth (negative is left of the plate's centre) and elevation in degrees of a camera at the front left, as on Bambu Lab printers."""
+"""Azimuth and elevation of the overview used when no camera is given."""
 
 
-def render(tp: Toolpath, progress: float, view: tuple[float, float] = DEFAULT_VIEW, panel: tuple[int, int] = (640, 540)) -> bytes:
-    """Draws the plate at a progress percentage from about the camera's viewpoint and from higher up, as a JPEG."""
+def _pinhole(cam, points: np.ndarray, z_now: float, full_aspect: float, crop, size):
+    """Projects points through a calibrated camera (see cameras.py) into a panel showing the camera's crop.
+
+    Returns pixel x, pixel y, depth and whether each point is in front of the
+    camera within the range where the lens model holds.
+    """
+    yaw, pitch, roll = (math.radians(v) for v in (cam.yaw, cam.pitch, cam.roll))
+    forward = np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)])
+    right = np.cross(forward, [0.0, 0.0, 1.0])
+    right /= np.linalg.norm(right)
+    up = np.cross(right, forward)
+    right, up = math.cos(roll) * right + math.sin(roll) * up, -math.sin(roll) * right + math.cos(roll) * up
+    # With a sinking bed the camera rises against the plate by the height printed so far.
+    position = np.array([cam.x, cam.y, cam.z + (z_now if cam.bed_drops else 0.0)])
+    rel = points - position
+    depth = rel @ forward
+    safe = np.where(depth > 1.0, depth, 1.0)
+    x, y = (rel @ right) / safe, (rel @ up) / safe
+    r2 = x * x + y * y
+    limit = -1.0 / (3.0 * cam.k1) if cam.k1 < 0 else 25.0  # beyond this the distortion folds back
+    scale = 1.0 + cam.k1 * r2
+    focal = 0.5 / math.tan(math.radians(cam.hfov) / 2)  # relative to the full frame's width
+    un = 0.5 + focal * x * scale
+    vn = 0.5 - focal * full_aspect * y * scale
+    cx, cy, cw, ch = crop
+    width, height = size
+    px = (un - cx) / cw * width
+    py = (vn - cy) / ch * height
+    return px, py, depth, (depth > 1.0) & (r2 < limit)
+
+
+def _splat_pixels(pixels, px, py, depth, colors, flat_color, dot: int) -> None:
+    px, py = np.rint(px).astype(np.int64), np.rint(py).astype(np.int64)
+    order = np.argsort(-depth, kind="stable")
+    px, py = px[order], py[order]
+    color = None if colors is None else np.clip(colors[order], 0, 255).astype(np.uint8)
+    height, width = pixels.shape[:2]
+    for dx in range(dot):
+        for dy in range(dot):
+            qx, qy = px + dx, py + dy
+            ok = (qx >= 0) & (qx < width) & (qy >= 0) & (qy < height)
+            if color is None:
+                pixels[qy[ok], qx[ok]] = flat_color
+            else:
+                pixels[qy[ok], qx[ok]] = color[ok]
+
+
+def _point_colors(tp: Toolpath, points: np.ndarray, seg: np.ndarray, z_now: float) -> np.ndarray:
+    kind = tp.kind[seg]
+    colors = np.empty((points.shape[0], 3), dtype=np.float32)
+    for k in (PART, SUPPORT, TOWER):
+        colors[kind == k] = COLORS[k]
+    shade = 0.55 + 0.45 * (points[:, 2] / max(tp.height, 1.0))
+    colors *= shade[:, None].astype(np.float32)
+    colors[points[:, 2] >= z_now - 1.2] = COLORS["recent"]
+    return colors
+
+
+def _camera_panel(tp: Toolpath, progress: float, cam, full_aspect: float, crop, size, title: str) -> Image.Image:
+    """The plate as the printer's own camera sees it, cropped like PrintGuard crops its photos."""
     z_now = tp.z_at(progress)
-    left = _panel(tp, progress, view[0], view[1], panel, "About from where the camera is")
+    image = Image.new("RGB", size, COLORS["background"])
+    draw = ImageDraw.Draw(image)
+    bx0, bx1, by0, by1 = tp.bed
+    edge = []
+    for (ax, ay), (bx, by) in zip(((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)), ((bx1, by0), (bx1, by1), (bx0, by1), (bx0, by0))):
+        for t in np.linspace(0.0, 1.0, 40, endpoint=False):
+            edge.append((ax + (bx - ax) * t, ay + (by - ay) * t, 0.0))
+    ex, ey, _, ok = _pinhole(cam, np.array(edge), z_now, full_aspect, crop, size)
+    outline = [(float(a), float(b)) for a, b, k in zip(ex, ey, ok) if k]
+    if len(outline) >= 3:
+        draw.polygon(outline, fill=COLORS["bed"], outline=COLORS["bed_line"])
+    pixels = np.asarray(image).copy()
+    total = float(np.hypot(tp.x1 - tp.x0, tp.y1 - tp.y0).sum()) if len(tp) else 0.0
+    step = max(0.6, total / MAX_POINTS)
+    printed = tp.pct <= progress
+    ghost, _ = _sample(tp, ~printed, step * 2)
+    if ghost.size:
+        gx, gy, gd, gok = _pinhole(cam, ghost, z_now, full_aspect, crop, size)
+        _splat_pixels(pixels, gx[gok], gy[gok], gd[gok], None, COLORS["ghost"], dot=1)
+    points, seg = _sample(tp, printed, step)
+    if points.size:
+        colors = _point_colors(tp, points, seg, z_now)
+        px, py, depth, ok = _pinhole(cam, points, z_now, full_aspect, crop, size)
+        _splat_pixels(pixels, px[ok], py[ok], depth[ok], colors[ok], None, dot=2)
+    image = Image.fromarray(pixels)
+    ImageDraw.Draw(image).text((10, 8), title, fill=COLORS["text"])
+    return image
+
+
+def render(
+    tp: Toolpath,
+    progress: float,
+    view: tuple[float, float] = DEFAULT_VIEW,
+    panel: tuple[int, int] = (640, 540),
+    camera=None,
+    crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    full_aspect: float = 16 / 9,
+) -> bytes:
+    """Draws the plate at a progress percentage from the camera's viewpoint and from higher up, as a JPEG.
+
+    With a ``camera`` (cameras.Camera) the first view is that camera's,
+    cropped like the photos (``crop`` as fractions x, y, w, h of the full frame,
+    whose width over height is ``full_aspect``). Without one it is an overview
+    from ``view`` (azimuth, elevation).
+    """
+    z_now = tp.z_at(progress)
+    if camera is not None:
+        height = panel[1]
+        width = max(200, int(round(height * full_aspect * crop[2] / crop[3])))
+        left = _camera_panel(tp, progress, camera, full_aspect, crop, (width, height), "As the printer's camera sees it")
+    else:
+        left = _panel(tp, progress, view[0], view[1], panel, "About from where the camera is")
     right = _panel(tp, progress, 0.0, 65.0, panel, "From the front and higher up, to see inside and behind")
-    sheet = Image.new("RGB", (panel[0] * 2 + 6, panel[1] + 34), COLORS["background"])
+    sheet = Image.new("RGB", (left.width + right.width + 6, panel[1] + 34), COLORS["background"])
     sheet.paste(left, (0, 0))
-    sheet.paste(right, (panel[0] + 6, 0))
+    sheet.paste(right, (left.width + 6, 0))
     legend = (
         f"Sliced print at {progress:.0f}% (layer at {z_now:.1f} of {tp.height:.1f} mm). "
         "Grey: part. Orange: support. Purple: prime tower. Red: last layers printed. Dim: still to print."

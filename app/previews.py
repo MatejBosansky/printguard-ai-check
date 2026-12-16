@@ -257,7 +257,8 @@ class Previews:
 
     def photos(
         self, printer_id: str, host: str, job: str, code: str, progress: float | None,
-        view: tuple[float, float] | None = None, wait_s: float = 90.0,
+        camera=None, crop: tuple[float, float, float, float] | None = None, reference: bytes | None = None,
+        wait_s: float = 90.0,
     ) -> list[Photo]:
         """The preview pictures for a check, fetching the file first if needed; empty when there is none."""
         if not available() or not (host and job and code) or progress is None:
@@ -272,7 +273,8 @@ class Previews:
             return []
         toolpath, picture = loaded
         try:
-            sheet = tp_mod.render(toolpath, progress, view or tp_mod.DEFAULT_VIEW)
+            crop = crop or (0.0, 0.0, 1.0, 1.0)
+            sheet = tp_mod.render(toolpath, progress, camera=camera, crop=crop, full_aspect=_full_aspect(reference, crop))
         except Exception as exc:  # a drawing bug must not stop the check
             log.exception("drawing the preview failed")
             self._set(printer_id, key, job, "error", f"drawing failed: {exc}")
@@ -356,6 +358,21 @@ class Previews:
                     os.unlink(os.path.join(self.dir, name))
                 except FileNotFoundError:
                     pass
+
+
+def _full_aspect(reference: bytes | None, crop: tuple[float, float, float, float]) -> float:
+    """Width over height of the camera's whole frame, from a cropped photo and the crop."""
+    if reference:
+        try:
+            from PIL import Image
+            import io
+
+            width, height = Image.open(io.BytesIO(reference)).size
+            if width and height and crop[2] > 0 and crop[3] > 0:
+                return (width / crop[2]) / (height / crop[3])
+        except Exception:
+            pass
+    return 16 / 9
 
 
 def printer_host(printer: Mapping[str, Any] | None) -> str | None:

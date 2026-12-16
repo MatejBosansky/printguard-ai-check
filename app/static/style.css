@@ -119,7 +119,10 @@ legend { font-weight: 600; padding: 0 0.35rem; }
 .help { color: var(--muted); font-size: 0.85rem; }
 .stack-box { display: grid; gap: 0.4rem; padding: 0.6rem 0.7rem; border: 1px dashed var(--line); border-radius: 8px; }
 .stack-box .label { font-size: 0.9rem; color: var(--muted); margin: 0; }
-input.narrow { width: 5rem; }
+input.narrow { width: 6rem; }
+.camera-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0.5rem; margin-top: 0.5rem; }
+.camera-grid label.stack { font-size: 0.8rem; }
+details summary { cursor: pointer; color: var(--accent); font-size: 0.9rem; }
 .with-button.small { font-size: 0.85rem; color: var(--muted); flex-wrap: wrap; }
 .saved { color: var(--good); font-weight: 400; font-size: 0.85rem; }
 .missing { color: var(--muted); font-weight: 400; font-size: 0.85rem; }
@@ -135,4 +138,34 @@ input.narrow { width: 5rem; }
 @media (max-width: 640px) {
   .check { flex-direction: column; }
   .thumb { width: 45vw; height: 34vw; }
+}
+
+/* Tabs */
+.top .actions { align-items: center; }
+.tabs {
+  display: flex; gap: 0.25rem; padding: 0 1.25rem; background: var(--panel); border-bottom: 1px solid var(--line);
+  overflow-x: auto; position: sticky; top: 0; z-index: 5;
+}
+.tabs button {
+  background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted);
+  padding: 0.7rem 0.9rem; font-weight: 600; white-space: nowrap;
+}
+.tabs button:hover { color: var(--text); }
+.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
+.banner { margin-top: 0.75rem; }
+main > section { display: grid; gap: 1rem; align-content: start; padding-top: 1rem; }
+main > section > h2 { margin-bottom: 0; }
+.cards.wide { grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+.filters { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.chip {
+  background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+  padding: 0.25rem 0.75rem; font-size: 0.85rem;
+}
+.chip.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.warn-text { color: var(--warn); }
+.card fieldset { padding: 0.75rem; }
+a { color: var(--accent); }
+@media (max-width: 640px) {
+  .cards.wide { grid-template-columns: 1fr; }
+  .top .sub { display: none; }
 }

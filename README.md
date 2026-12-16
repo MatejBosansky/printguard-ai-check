@@ -11,7 +11,7 @@ Claude runs through the Claude Code CLI signed in with **your own Claude subscri
 3. For a new alert it fetches the photo PrintGuard saved for that alert and a fresh frame from the camera. It asks Claude for a verdict: `failure`, `ok` or `unsure`.
 4. What happens next depends on the verdict:
    - `failure` goes to Pushbullet with the photo.
-   - `unsure` goes to Pushbullet too, unless you turn that off.
+   - `unsure` is checked again a few minutes later and goes to Pushbullet only if Claude is still unsure. You can also have it sent at once or only logged.
    - `ok` is only logged.
 
 For Bambu Lab printers Claude can also see a drawing of the sliced print at the current progress, supports included. See [Model preview](#model-preview-bambu-lab-printers).
@@ -19,10 +19,11 @@ For Bambu Lab printers Claude can also see a drawing of the sliced print at the 
 Safety nets:
 
 - **3-minute guard.** Claude checks one printer at most once every 3 minutes. Alerts in between wait, and the next check covers them.
-- **Hourly limit.** At most 10 AI checks run per hour. Above that, alerts are forwarded without a check, so the limit never hides a real failure.
-- **Fail-open.** The alert is forwarded unchecked if the AI check fails, for example when the usage limit is reached, Claude is unreachable, the token is invalid or there is no photo.
+- **Hourly limit.** At most 10 AI checks run per hour. Above that, alerts wait for the next free check by default, so you get no unchecked notification. You can have them forwarded unchecked or only logged instead.
+- **Fail-open.** The alert is forwarded unchecked if the AI check fails, for example when the usage limit is reached, Claude is unreachable, the token is invalid or there is no photo. It can also be retried up to 3 times first, or only logged.
+- **Nothing printed yet.** Alerts at 0% progress (heating and levelling) are skipped and use up no AI checks. This can be turned off.
 
-Each PrintGuard monitor (printer camera) is handled on its own, with its own guard, AI on/off switch and notes about the camera view.
+Each PrintGuard monitor (printer camera) is handled on its own, with its own guard, AI on/off switch, notes about the camera view and camera position for the drawing.
 
 Expect notifications to arrive up to about 1 to 1.5 minutes after PrintGuard's alert: the poll interval plus the roughly 10-second check.
 
@@ -42,12 +43,11 @@ Expect notifications to arrive up to about 1 to 1.5 minutes after PrintGuard's a
    - creates `data/` (mode 700);
    - optionally copies a Pushbullet token from another app's JSON config, when you run it as `SEED_PUSHBULLET_FROM=/path/to/config.json ./install.sh`. The token is never printed.
 3. Set your PrintGuard address and time zone in `docker-compose.yml`, then start it with `docker compose up -d`. In Portainer, go to Stacks, then Add stack, paste `docker-compose.yml` and replace `./data` with an absolute path on the host.
-4. Open `http://<host>:8011` and finish the setup:
-   - Paste the Claude Code token (see below).
-   - Check the Pushbullet token.
-   - Press **Send test notification**.
-   - Press **Test AI on the current frame**.
-5. For each printer, describe the camera view in **Notes for the AI**. For example, mention a logo on the build plate or strong reflections. This helps Claude ignore what is normal for that camera.
+4. Open `http://<host>:8011` and finish the setup. The UI has the tabs **Overview**, **Checks**, **Printers**, **Notifications** and **Settings**.
+   - Under **Settings**, paste the Claude Code token (see below).
+   - Under **Notifications**, check the Pushbullet token, choose when to be notified and press **Send test notification**.
+   - Under **Overview**, press **Test AI on the current frame** on a printer while it prints.
+5. For each printer, describe the camera view in **Notes for the AI** under **Printers**. For example, mention a logo on the build plate or strong reflections. This helps Claude ignore what is normal for that camera.
 
 To update, run `./install.sh` again, then `docker compose up -d` (in Portainer: Update the stack, without re-pulling the image).
 
@@ -57,7 +57,7 @@ Tree supports, support interfaces and thin features can look like spaghetti in a
 
 1. When a print starts, the service downloads the print's sliced file from the printer. A Bambu Lab printer keeps the `.gcode.3mf` of every print in the root of its storage under the job's name and serves it over FTPS (port 990, user `bblp`, the printer's access code). This works in cloud mode too.
 2. It reads the extrusion moves out of the gcode once per print. A 17 MB gcode takes well under a second on a laptop.
-3. For each check it draws the moves printed up to the progress the printer reports, from two viewpoints:
+3. For each check it draws the moves printed up to the progress the printer reports, from two viewpoints: as the printer's camera sees it, and from above the front of the plate. In both:
    - parts in grey, supports in orange and a prime tower in purple;
    - the newest layers in red;
    - what is still to come, faintly behind.
@@ -66,7 +66,20 @@ Tree supports, support interfaces and thin features can look like spaghetti in a
 Nothing is sliced on the server; the file on the printer is already sliced. To turn it on:
 
 - Enter the printer's access code on its card under **Printers**. It is shown on the printer under its network settings.
-- The first view's angle can be set per printer. The default is left of the plate's centre and from above, like the chamber camera of an H2C.
+- Check the camera under **Camera for the drawing** on the printer's card (see below).
+
+### Camera for the drawing
+
+The first view is drawn from where the printer's camera sits, so it lines up with the photos. Each printer card has a preset list:
+
+- **Automatic** picks a preset from the printer model PrintGuard reports.
+- **Bambu Lab H2D, H2S, H2C** was measured from photos of an H2C chamber camera.
+- The other presets are estimates of where the stock camera sits: Bambu Lab X1, P1, P2, A1 and A1 mini; Prusa Core One, XL, MK4 and MINI; and generic front-left cameras.
+- **Custom** lets you set the position, direction, field of view and lens distortion yourself, under **Camera position and lens**.
+
+**The bed moves down during a print** tells the drawing whether the camera stays still while the print sinks with the bed. That is the case on printers whose bed moves in Z, such as the Bambu Lab X1, P1, P2 and H2 and the Prusa Core One and XL. Turn it off on bed slingers such as the Bambu Lab A1 and the Prusa MK4 and MINI, where the print head rises instead.
+
+If the drawing does not line up with the photos, adjust the values and save. Drawings are made only for Bambu Lab printers so far, because the service needs to fetch the print's sliced file from the printer.
 
 If anything fails, for example a wrong code, a file that can't be found or a print started from a USB stick, the check goes on with the photos only, and the card shows why.
 
@@ -99,17 +112,19 @@ Everything is set in the web UI and saved to `data/config.json`.
 | While all printers are off, check whether one is switched on every | 10 min | Polling while every printer is off |
 | While a printer is on, look for new alerts every | 60 s | Polling while a printer is on |
 | Minimum time between AI checks of one printer | 3 min | The guard described above; 0 turns it off |
-| Maximum AI checks per hour | 10 | Above this, alerts are forwarded unchecked |
+| Maximum AI checks per hour | 10 | What happens above this is set under Notifications |
 | Claude model | `opus` | An alias (`opus`, `sonnet`, `haiku`) or a full model ID |
 | Effort | `low` | Claude Code's `--effort` |
 | Timeout | 180 s | A slower answer counts as a failed check |
-| Notify when the AI is unsure | on | |
-| Notify when the AI check fails | on | The alert is forwarded unchecked |
+| When Claude is unsure | check again | Check again a few minutes later and notify only if still unsure, notify at once, or only log it |
+| When the hourly limit of AI checks is reached | wait | Wait for the next free check (at most an hour), send the alert unchecked, or only log it |
+| When the AI check fails | send | Send the alert unchecked, try again up to 3 times first, or only log it |
+| Ignore alerts at 0% | on | Skipped alerts use up no AI checks |
 | Attach the photo | on | The latest frame, or the alert photo if there is none |
 | Show Claude a drawing of the sliced print | on | Bambu Lab printers with an access code set on their card |
 | Checks to keep in the log | 200 | Older checks and their photos are deleted |
 
-Each printer also has an **AI check** switch: with it off, alerts are forwarded unchecked. It also has **Notes for the AI**, which are added to the prompt.
+Each printer also has an **AI check** switch: with it off, alerts are forwarded unchecked. It also has **Notes for the AI**, which are added to the prompt, the Bambu Lab access code and the camera for the drawing.
 
 ## Files
 

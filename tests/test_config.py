@@ -102,11 +102,14 @@ class ConfigTest(unittest.TestCase):
     def test_monitor_settings_merge(self):
         cfg = apply_patch(defaults({}), {"monitors": {"m1": {"notes": " Logo on the plate. "}}})
         cfg = apply_patch(cfg, {"monitors": {"m1": {"ai_check": False}}})
-        view = {"view_azimuth": -35.0, "view_elevation": 30.0}
-        self.assertEqual(monitor_settings(cfg, "m1"), {"ai_check": False, "notes": "Logo on the plate.", **view})
-        self.assertEqual(monitor_settings(cfg, "other"), {"ai_check": True, "notes": "", **view})
-        cfg = apply_patch(cfg, {"monitors": {"m1": {"view_azimuth": -200, "view_elevation": 40}}})
-        self.assertEqual((cfg["monitors"]["m1"]["view_azimuth"], cfg["monitors"]["m1"]["view_elevation"]), (-90.0, 40.0))
+        auto = {"camera": {"preset": "auto"}}
+        self.assertEqual(monitor_settings(cfg, "m1"), {"ai_check": False, "notes": "Logo on the plate.", **auto})
+        self.assertEqual(monitor_settings(cfg, "other"), {"ai_check": True, "notes": "", **auto})
+        cfg = apply_patch(cfg, {"monitors": {"m1": {"camera": {"preset": "custom", "pitch": -120, "hfov": 80, "bed_drops": False}}}})
+        self.assertEqual(cfg["monitors"]["m1"]["camera"], {"preset": "custom", "pitch": -89.0, "hfov": 80.0, "bed_drops": False})
+        for bad in ({"preset": "nope"}, {"yaw": "left"}, {"bed_drops": 1}, {"zoom": 2}, "auto"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                apply_patch(cfg, {"monitors": {"m1": {"camera": bad}}})
         cfg = apply_patch(cfg, {"monitors": {"m1": None}})
         self.assertEqual(cfg["monitors"], {})
 
@@ -123,6 +126,20 @@ class ConfigTest(unittest.TestCase):
         for bad in ({"p1": "12-34!"}, {"../p": "12345678"}, {"p1": 1234}, ["p1"]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 settings.update({"printer_codes": bad})
+
+    def test_old_notification_switches_carry_over(self):
+        with open(self.path, "w") as fh:
+            json.dump({"notify_unsure": False, "notify_ai_errors": True}, fh)
+        cfg = Settings(self.path, env={}).get()
+        self.assertEqual((cfg["on_unsure"], cfg["on_error"], cfg["on_limit"]), ("log", "send", "wait"))
+        self.assertNotIn("notify_unsure", cfg)
+
+    def test_choices(self):
+        cfg = apply_patch(defaults({}), {"on_unsure": "send", "on_limit": "log", "on_error": "retry"})
+        self.assertEqual((cfg["on_unsure"], cfg["on_limit"], cfg["on_error"]), ("send", "log", "retry"))
+        for bad in ({"on_limit": "retry"}, {"on_error": "wait"}, {"on_unsure": True}, {"notify_unsure": True}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                apply_patch(defaults({}), bad)
 
     def test_failed_update_changes_nothing(self):
         settings = Settings(self.path, env={})

@@ -14,9 +14,17 @@ import tempfile
 import threading
 from typing import Any, Mapping
 
+from . import cameras
+
 SECRET_KEYS = ("printguard_token", "claude_oauth_token", "pushbullet_token")
 EFFORTS = ("low", "medium", "high")
-BOOL_KEYS = ("enabled", "notify_unsure", "notify_ai_errors", "attach_photo", "model_preview")
+BOOL_KEYS = ("enabled", "attach_photo", "model_preview", "skip_zero_progress")
+CHOICES: dict[str, tuple[str, ...]] = {
+    "on_unsure": ("recheck", "send", "log"),
+    "on_limit": ("wait", "send", "log"),
+    "on_error": ("send", "retry", "log"),
+}
+"""What to do when Claude is unsure, when the hourly limit is reached and when a check fails."""
 INT_RANGES: dict[str, tuple[int, int]] = {
     "idle_interval_min": (1, 120),
     "active_interval_s": (15, 600),
@@ -36,7 +44,7 @@ MONITOR_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 ACCESS_CODE_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
 URL_RE = re.compile(r"^https?://[^\s/]+(/\S*)?$")
 MAX_NOTES = 2000
-VIEW_RANGES = {"view_azimuth": (-90.0, 90.0), "view_elevation": (5.0, 85.0)}
+
 
 DEFAULTS: dict[str, Any] = {
     "enabled": True,
@@ -48,8 +56,10 @@ DEFAULTS: dict[str, Any] = {
     "model": "opus",
     "effort": "low",
     "ai_timeout_s": 180,
-    "notify_unsure": True,
-    "notify_ai_errors": True,
+    "on_unsure": "recheck",
+    "on_limit": "wait",
+    "on_error": "send",
+    "skip_zero_progress": True,
     "attach_photo": True,
     "model_preview": True,
     "keep_checks": 200,
@@ -88,7 +98,7 @@ def secret_problem(key: str, value: str) -> str | None:
 
 def monitor_settings(cfg: Mapping[str, Any], monitor_id: str) -> dict[str, Any]:
     """Returns one monitor's settings with defaults filled in."""
-    return {"ai_check": True, "notes": "", "view_azimuth": -35.0, "view_elevation": 30.0, **cfg.get("monitors", {}).get(monitor_id, {})}
+    return {"ai_check": True, "notes": "", "camera": {"preset": "auto"}, **cfg.get("monitors", {}).get(monitor_id, {})}
 
 
 def apply_patch(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
@@ -119,6 +129,10 @@ def apply_patch(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
             if not isinstance(value, str) or not MODEL_RE.match(value.strip()):
                 raise ValueError("model must be an alias such as opus, or a model ID")
             cfg[key] = value.strip()
+        elif key in CHOICES:
+            if value not in CHOICES[key]:
+                raise ValueError(f"{key} must be one of: {', '.join(CHOICES[key])}")
+            cfg[key] = value
         elif key == "effort":
             if value not in EFFORTS:
                 raise ValueError(f"effort must be one of: {', '.join(EFFORTS)}")
@@ -162,11 +176,8 @@ def _patch_monitors(current: Mapping[str, Any], patch: Any) -> dict[str, Any]:
                 if not isinstance(value, bool):
                     raise ValueError("ai_check must be true or false")
                 entry[key] = value
-            elif key in VIEW_RANGES:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
-                    raise ValueError(f"{key} must be a number")
-                low, high = VIEW_RANGES[key]
-                entry[key] = float(min(max(value, low), high))
+            elif key == "camera":
+                entry[key] = cameras.validate(value)
             elif key == "notes":
                 if not isinstance(value, str):
                     raise ValueError("notes must be text")
@@ -216,6 +227,11 @@ class Settings:
             for key in DEFAULTS:
                 if key in stored:
                     self._cfg[key] = stored[key]
+            # Settings from before the three choices: keep what they did.
+            if "on_unsure" not in stored and "notify_unsure" in stored:
+                self._cfg["on_unsure"] = "send" if stored["notify_unsure"] else "log"
+            if "on_error" not in stored and "notify_ai_errors" in stored:
+                self._cfg["on_error"] = "send" if stored["notify_ai_errors"] else "log"
         else:
             self._save(self._cfg)
 
@@ -237,6 +253,8 @@ class Settings:
         cfg["secrets"] = secrets
         cfg["limits"] = {key: list(bounds) for key, bounds in INT_RANGES.items()}
         cfg["efforts"] = list(EFFORTS)
+        cfg["choices"] = {key: list(values) for key, values in CHOICES.items()}
+        cfg["camera_presets"] = cameras.catalogue()
         return cfg
 
     def update(self, patch: Any) -> dict[str, Any]:

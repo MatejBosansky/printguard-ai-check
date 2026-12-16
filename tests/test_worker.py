@@ -17,6 +17,30 @@ class FirstPoll(WorkerCase):
         self.assertEqual(self.store.state["last_alert_ts"], START - 300)
 
 
+class ZeroProgress(WorkerCase):
+    def alert_at(self, progress):
+        self.pg.printers_list[0]["device_state"]["progress"] = progress
+        self.worker.tick()
+        self.clock.advance(30)
+        self.pg.add_alert("m1", self.clock.t)
+        self.clock.advance(30)
+        self.worker.tick()
+
+    def test_alerts_at_zero_percent_are_skipped(self):
+        self.alert_at(0.0)
+        self.assertEqual(self.ai.calls, [])
+        self.assertIn("0%", self.checks("skipped")[0]["note"])
+
+    def test_alerts_at_zero_percent_can_be_checked(self):
+        self.settings.update({"skip_zero_progress": False})
+        self.alert_at(0.0)
+        self.assertEqual(len(self.ai.calls), 1)
+
+    def test_alerts_once_printing_are_checked(self):
+        self.alert_at(1.0)
+        self.assertEqual(len(self.ai.calls), 1)
+
+
 class Downtime(WorkerCase):
     def test_alerts_from_a_long_downtime_are_ignored(self):
         self.worker.tick()
@@ -124,13 +148,57 @@ class Verdicts(WorkerCase):
         self.assertEqual(jpeg, b"current-c1")
         self.assertEqual(self.checks()[0]["action"], "notified")
 
-    def test_unsure_is_sent_by_default(self):
+    def test_unsure_can_be_sent_at_once(self):
+        self.settings.update({"on_unsure": "send"})
         self.ai.verdicts.append(Verdict(verdict="unsure", confidence=0.4, reason="Too dark."))
         self.worker.tick()
         self.assertEqual(self.push.sent[0][1], "Possible print problem: Printer One")
 
+    def test_unsure_is_checked_again_and_then_sent(self):
+        self.ai.verdicts += [Verdict(verdict="unsure", confidence=0.4, reason="Too dark."), Verdict(verdict="unsure", confidence=0.5, reason="Still dark.")]
+        self.worker.tick()
+        self.assertEqual(self.push.sent, [])
+        self.assertEqual(self.checks()[0]["action"], "recheck_later")
+        row = self.worker.status()["monitors"][0]
+        self.assertEqual((row["pending"], row["waiting"]), (1, "recheck"))
+        self.clock.advance(120)
+        self.worker.tick()
+        self.assertEqual(len(self.ai.calls), 1)  # not before three minutes
+        self.clock.advance(61)
+        self.worker.tick()
+        self.assertEqual(len(self.ai.calls), 2)
+        self.assertEqual(self.push.sent[0][1], "Possible print problem: Printer One")
+        self.assertEqual(self.checks()[-1]["note"], "second look after an unsure verdict")
+        self.assertEqual(self.worker.status()["monitors"][0]["pending"], 0)
+
+    def test_an_unsure_verdict_that_clears_up_stays_quiet(self):
+        self.ai.verdicts += [Verdict(verdict="unsure", confidence=0.4, reason="Too dark."), Verdict(verdict="ok", confidence=0.9, reason="Fine now.")]
+        self.worker.tick()
+        self.clock.advance(181)
+        self.worker.tick()
+        self.assertEqual(self.push.sent, [])
+        self.assertEqual([c["action"] for c in self.checks()], ["recheck_later", "suppressed"])
+
+    def test_failed_checks_can_be_retried(self):
+        self.settings.update({"on_error": "retry"})
+        self.ai.verdicts += [Verdict(error="Claude Code error: overloaded")] * 4
+        for _ in range(4):
+            self.worker.tick()
+            self.clock.advance(181)
+        self.assertEqual(len(self.ai.calls), 4)
+        self.assertEqual([c["action"] for c in self.checks()], ["retry_later"] * 3 + ["notified"])
+        self.assertEqual(self.push.sent[0][1], "PrintGuard alert (AI check failed 4 times): Printer One")
+
+    def test_a_retry_that_works_stays_quiet(self):
+        self.settings.update({"on_error": "retry"})
+        self.ai.verdicts += [Verdict(error="Claude Code error: overloaded"), Verdict(verdict="ok", confidence=0.9, reason="Fine.")]
+        self.worker.tick()
+        self.clock.advance(181)
+        self.worker.tick()
+        self.assertEqual(self.push.sent, [])
+
     def test_unsure_can_be_kept_quiet(self):
-        self.settings.update({"notify_unsure": False})
+        self.settings.update({"on_unsure": "log"})
         self.ai.verdicts.append(Verdict(verdict="unsure", confidence=0.4, reason="Too dark."))
         self.worker.tick()
         self.assertEqual(self.push.sent, [])
@@ -144,7 +212,7 @@ class Verdicts(WorkerCase):
         self.assertIn("AI check failed: Claude Code error: usage limit reached", body)
 
     def test_a_failed_ai_check_can_be_kept_quiet(self):
-        self.settings.update({"notify_ai_errors": False})
+        self.settings.update({"on_error": "log"})
         self.ai.verdicts.append(Verdict(error="timeout"))
         self.worker.tick()
         self.assertEqual(self.push.sent, [])
@@ -218,8 +286,31 @@ class Guard(WorkerCase):
         self.alert_and_tick()
         self.assertEqual(len(self.ai.calls), 2)
 
-    def test_hourly_limit_forwards_alerts_unchecked(self):
+    def test_hourly_limit_waits_for_a_free_check(self):
         self.settings.update({"max_checks_per_hour": 1, "min_check_interval_min": 0})
+        self.alert_and_tick()
+        first_run = self.store.state["ai_runs"][0]
+        self.alert_and_tick()
+        self.assertEqual(len(self.ai.calls), 1)
+        self.assertEqual(self.push.sent, [])
+        row = self.worker.status()["monitors"][0]
+        self.assertEqual((row["pending"], row["waiting"]), (1, "limit"))
+        self.assertAlmostEqual(row["next_check_at"], first_run + 3601, places=3)
+        self.clock.t = first_run + 3602
+        self.worker.tick()
+        self.assertEqual(len(self.ai.calls), 2)
+        self.assertEqual(self.push.sent, [])
+
+    def test_hourly_limit_can_only_log(self):
+        self.settings.update({"max_checks_per_hour": 1, "min_check_interval_min": 0, "on_limit": "log"})
+        self.alert_and_tick()
+        self.alert_and_tick()
+        self.assertEqual(self.push.sent, [])
+        self.assertIn("limit of 1 AI checks", self.checks("skipped")[0]["note"])
+        self.assertEqual(self.worker.status()["monitors"][0]["pending"], 0)
+
+    def test_hourly_limit_forwards_alerts_unchecked(self):
+        self.settings.update({"max_checks_per_hour": 1, "min_check_interval_min": 0, "on_limit": "send"})
         self.alert_and_tick()
         self.alert_and_tick()
         self.assertEqual(len(self.ai.calls), 1)

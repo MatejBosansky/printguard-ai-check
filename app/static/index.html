@@ -10,41 +10,70 @@
 <body>
 <header class="top">
   <div class="brand">
-    <img src="/static/icon.svg" alt="" width="36" height="36">
+    <img src="/static/icon.svg" alt="" width="32" height="32">
     <div>
       <h1>PrintGuard AI Check</h1>
       <p class="sub">Claude confirms PrintGuard alerts before they reach your phone.</p>
     </div>
   </div>
   <div class="actions">
-    <button id="poll-now" type="button">Check now</button>
-    <button id="test-notify" type="button" class="secondary">Send test notification</button>
+    <span id="mode" class="pill starting">Starting</span>
+    <button id="poll-now" type="button" class="secondary">Check now</button>
   </div>
 </header>
 
-<div class="statusbar">
-  <span id="mode" class="pill starting">Starting</span>
-  <span id="poll-meta" class="muted"></span>
-</div>
+<nav class="tabs" role="tablist" aria-label="Sections">
+  <button type="button" role="tab" data-tab="overview">Overview</button>
+  <button type="button" role="tab" data-tab="checks">Checks</button>
+  <button type="button" role="tab" data-tab="printers">Printers</button>
+  <button type="button" role="tab" data-tab="notifications">Notifications</button>
+  <button type="button" role="tab" data-tab="settings">Settings</button>
+</nav>
+
 <div id="error-banner" class="banner" hidden></div>
 
 <main>
-  <section>
-    <h2>Printers</h2>
+  <section data-panel="overview" role="tabpanel">
+    <p id="poll-meta" class="muted small"></p>
     <div id="monitors" class="cards"><p class="muted placeholder">Waiting for the first poll…</p></div>
+    <div class="section-head">
+      <h2>Latest checks</h2>
+      <a href="#checks" class="small">All checks</a>
+    </div>
+    <div id="latest-checks" class="checks"><p class="muted">No checks yet.</p></div>
   </section>
 
-  <section>
+  <section data-panel="checks" role="tabpanel" hidden>
     <div class="section-head">
-      <h2>Recent checks</h2>
-      <label class="inline"><input type="checkbox" id="show-skipped"> Show skipped alerts</label>
+      <h2>Checks</h2>
+      <div class="filters" role="group" aria-label="Show">
+        <button type="button" data-filter="all" class="chip">All</button>
+        <button type="button" data-filter="notified" class="chip">Notifications sent</button>
+        <button type="button" data-filter="quiet" class="chip">False alarms</button>
+        <button type="button" data-filter="skipped" class="chip">Skipped</button>
+      </div>
     </div>
     <div id="checks" class="checks"><p class="muted">No checks yet.</p></div>
   </section>
 
-  <section>
+  <section data-panel="printers" role="tabpanel" hidden>
+    <h2>Printers</h2>
+    <p class="muted small">Settings for each printer that PrintGuard watches.</p>
+    <div id="printer-settings" class="cards wide"><p class="muted placeholder">Waiting for the first poll…</p></div>
+  </section>
+
+  <section data-panel="notifications" role="tabpanel" hidden>
+    <div class="section-head">
+      <h2>Notifications</h2>
+      <button id="test-notify" type="button" class="secondary">Send test notification</button>
+    </div>
+    <p class="muted small">A notification always goes out when Claude sees a failure. These settings decide the other cases.</p>
+    <form id="notify-form" class="settings" autocomplete="off"><p class="muted">Loading…</p></form>
+  </section>
+
+  <section data-panel="settings" role="tabpanel" hidden>
     <h2>Settings</h2>
-    <form id="settings" class="settings" autocomplete="off"><p class="muted">Loading…</p></form>
+    <form id="settings-form" class="settings" autocomplete="off"><p class="muted">Loading…</p></form>
   </section>
 </main>
 
